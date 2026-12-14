@@ -4,6 +4,11 @@
 //! This ensures JSON payloads match the expected OTLP format before decoding.
 
 use base64::{engine::general_purpose::STANDARD as BASE64_STANDARD, Engine};
+use opentelemetry_proto::tonic::{
+    logs::v1::SeverityNumber,
+    metrics::v1::AggregationTemporality,
+    trace::v1::{span::SpanKind, status::StatusCode},
+};
 use serde_json::Value as JsonValue;
 
 use super::DecodeError;
@@ -20,25 +25,17 @@ pub struct MetricSkipCounts {
     pub summaries: usize,
 }
 
-/// Normalize OTLP JSON bytes into canonical OTLP JSON bytes.
-///
-/// This converts enum string values to their numeric equivalents and
-/// validates ID fields (trace_id, span_id, parent_span_id).
-pub fn normalize_json_bytes(body: &[u8]) -> Result<Vec<u8>, DecodeError> {
-    let mut value: JsonValue =
-        serde_json::from_slice(body).map_err(|e| DecodeError::Parse(e.to_string()))?;
+pub(super) fn normalized_value(body: &[u8]) -> Result<JsonValue, DecodeError> {
+    let mut value = serde_json::from_slice(body)?;
     normalise_json_value(&mut value, None)?;
-    serde_json::to_vec(&value).map_err(|e| DecodeError::Parse(e.to_string()))
+    Ok(value)
 }
 
 /// Normalize canonical OTLP JSON to ensure enum strings are numeric.
 ///
 /// This function recursively traverses JSON and converts known enum fields
 /// from their string representation to numeric values.
-pub fn normalise_json_value(
-    value: &mut JsonValue,
-    key_hint: Option<&str>,
-) -> Result<(), DecodeError> {
+fn normalise_json_value(value: &mut JsonValue, key_hint: Option<&str>) -> Result<(), DecodeError> {
     match value {
         JsonValue::Object(map) => {
             for (key, val) in map.iter_mut() {
@@ -129,111 +126,42 @@ fn convert_string_field(key: &str, value: &str) -> Result<Option<JsonValue>, Dec
 
     match key {
         "traceId" | "spanId" | "parentSpanId" | "trace_id" | "span_id" | "parent_span_id" => {
-            validate_id_field(value, key)?;
+            if const_hex::decode(value).is_err() {
+                let bytes = BASE64_STANDARD.decode(value).map_err(|_| {
+                    DecodeError::Parse(format!("Failed to decode {key}: expected hex or base64"))
+                })?;
+                return Ok(Some(JsonValue::String(const_hex::encode(bytes))));
+            }
+            Ok(None)
+        }
+        "bytesValue" => {
+            if let Ok(bytes) = const_hex::decode(value) {
+                return Ok(Some(JsonValue::String(BASE64_STANDARD.encode(bytes))));
+            }
+            if BASE64_STANDARD.decode(value).is_err() {
+                return Ok(Some(JsonValue::String(
+                    BASE64_STANDARD.encode(value.as_bytes()),
+                )));
+            }
             Ok(None)
         }
         "severityNumber" | "severity_number" => {
-            convert_enum_or_number(value, severity_number_from_str)
+            Ok(enum_number(value, SeverityNumber::from_str_name))
         }
         "aggregationTemporality" | "aggregation_temporality" => {
-            convert_enum_or_number(value, aggregation_temporality_from_str)
+            Ok(enum_number(value, AggregationTemporality::from_str_name))
         }
-        "kind" => convert_enum_or_number(value, span_kind_from_str),
-        "code" => convert_enum_or_number(value, status_code_from_str),
+        "kind" => Ok(enum_number(value, SpanKind::from_str_name)),
+        "code" => Ok(enum_number(value, StatusCode::from_str_name)),
         _ => Ok(None),
     }
 }
 
-fn convert_enum_or_number(
-    value: &str,
-    map_enum: fn(&str) -> Option<i64>,
-) -> Result<Option<JsonValue>, DecodeError> {
-    if let Some(mapped) = map_enum(value) {
-        return Ok(Some(JsonValue::Number(mapped.into())));
-    }
-    if let Ok(parsed) = value.parse::<i64>() {
-        return Ok(Some(JsonValue::Number(parsed.into())));
-    }
-    Ok(None)
-}
-
-fn validate_id_field(value: &str, key: &str) -> Result<(), DecodeError> {
-    if value.is_empty() {
-        return Ok(());
-    }
-
-    if const_hex::decode(value).is_ok() {
-        return Ok(());
-    }
-
-    if BASE64_STANDARD.decode(value).is_ok() {
-        return Ok(());
-    }
-
-    Err(DecodeError::Parse(format!(
-        "Failed to decode {key}: expected hex or base64"
-    )))
-}
-
-fn span_kind_from_str(value: &str) -> Option<i64> {
-    match value {
-        "SPAN_KIND_UNSPECIFIED" => Some(0),
-        "SPAN_KIND_INTERNAL" => Some(1),
-        "SPAN_KIND_SERVER" => Some(2),
-        "SPAN_KIND_CLIENT" => Some(3),
-        "SPAN_KIND_PRODUCER" => Some(4),
-        "SPAN_KIND_CONSUMER" => Some(5),
-        _ => None,
-    }
-}
-
-fn status_code_from_str(value: &str) -> Option<i64> {
-    match value {
-        "STATUS_CODE_UNSET" => Some(0),
-        "STATUS_CODE_OK" => Some(1),
-        "STATUS_CODE_ERROR" => Some(2),
-        _ => None,
-    }
-}
-
-fn severity_number_from_str(value: &str) -> Option<i64> {
-    match value {
-        "SEVERITY_NUMBER_UNSPECIFIED" => Some(0),
-        "SEVERITY_NUMBER_TRACE" => Some(1),
-        "SEVERITY_NUMBER_TRACE2" => Some(2),
-        "SEVERITY_NUMBER_TRACE3" => Some(3),
-        "SEVERITY_NUMBER_TRACE4" => Some(4),
-        "SEVERITY_NUMBER_DEBUG" => Some(5),
-        "SEVERITY_NUMBER_DEBUG2" => Some(6),
-        "SEVERITY_NUMBER_DEBUG3" => Some(7),
-        "SEVERITY_NUMBER_DEBUG4" => Some(8),
-        "SEVERITY_NUMBER_INFO" => Some(9),
-        "SEVERITY_NUMBER_INFO2" => Some(10),
-        "SEVERITY_NUMBER_INFO3" => Some(11),
-        "SEVERITY_NUMBER_INFO4" => Some(12),
-        "SEVERITY_NUMBER_WARN" => Some(13),
-        "SEVERITY_NUMBER_WARN2" => Some(14),
-        "SEVERITY_NUMBER_WARN3" => Some(15),
-        "SEVERITY_NUMBER_WARN4" => Some(16),
-        "SEVERITY_NUMBER_ERROR" => Some(17),
-        "SEVERITY_NUMBER_ERROR2" => Some(18),
-        "SEVERITY_NUMBER_ERROR3" => Some(19),
-        "SEVERITY_NUMBER_ERROR4" => Some(20),
-        "SEVERITY_NUMBER_FATAL" => Some(21),
-        "SEVERITY_NUMBER_FATAL2" => Some(22),
-        "SEVERITY_NUMBER_FATAL3" => Some(23),
-        "SEVERITY_NUMBER_FATAL4" => Some(24),
-        _ => None,
-    }
-}
-
-fn aggregation_temporality_from_str(value: &str) -> Option<i64> {
-    match value {
-        "AGGREGATION_TEMPORALITY_UNSPECIFIED" => Some(0),
-        "AGGREGATION_TEMPORALITY_DELTA" => Some(1),
-        "AGGREGATION_TEMPORALITY_CUMULATIVE" => Some(2),
-        _ => None,
-    }
+fn enum_number<T: Into<i32>>(value: &str, lookup: fn(&str) -> Option<T>) -> Option<JsonValue> {
+    lookup(value)
+        .map(Into::into)
+        .or_else(|| value.parse().ok())
+        .map(JsonValue::from)
 }
 
 #[cfg(test)]
@@ -243,61 +171,56 @@ mod tests {
     #[test]
     fn test_normalize_severity_number_string() {
         let json = r#"{"severityNumber": "SEVERITY_NUMBER_INFO"}"#;
-        let result = normalize_json_bytes(json.as_bytes()).unwrap();
-        let parsed: JsonValue = serde_json::from_slice(&result).unwrap();
+        let parsed = normalized_value(json.as_bytes()).unwrap();
         assert_eq!(parsed["severityNumber"], 9);
     }
 
     #[test]
     fn test_normalize_severity_number_numeric_string() {
         let json = r#"{"severityNumber": "9"}"#;
-        let result = normalize_json_bytes(json.as_bytes()).unwrap();
-        let parsed: JsonValue = serde_json::from_slice(&result).unwrap();
+        let parsed = normalized_value(json.as_bytes()).unwrap();
         assert_eq!(parsed["severityNumber"], 9);
     }
 
     #[test]
     fn test_normalize_span_kind() {
         let json = r#"{"kind": "SPAN_KIND_SERVER"}"#;
-        let result = normalize_json_bytes(json.as_bytes()).unwrap();
-        let parsed: JsonValue = serde_json::from_slice(&result).unwrap();
+        let parsed = normalized_value(json.as_bytes()).unwrap();
         assert_eq!(parsed["kind"], 2);
     }
 
     #[test]
     fn test_normalize_status_code() {
         let json = r#"{"code": "STATUS_CODE_ERROR"}"#;
-        let result = normalize_json_bytes(json.as_bytes()).unwrap();
-        let parsed: JsonValue = serde_json::from_slice(&result).unwrap();
+        let parsed = normalized_value(json.as_bytes()).unwrap();
         assert_eq!(parsed["code"], 2);
     }
 
     #[test]
     fn test_normalize_aggregation_temporality() {
         let json = r#"{"aggregationTemporality": "AGGREGATION_TEMPORALITY_CUMULATIVE"}"#;
-        let result = normalize_json_bytes(json.as_bytes()).unwrap();
-        let parsed: JsonValue = serde_json::from_slice(&result).unwrap();
+        let parsed = normalized_value(json.as_bytes()).unwrap();
         assert_eq!(parsed["aggregationTemporality"], 2);
     }
 
     #[test]
     fn test_validate_hex_trace_id() {
         let json = r#"{"traceId": "0af7651916cd43dd8448eb211c80319c"}"#;
-        let result = normalize_json_bytes(json.as_bytes());
+        let result = normalized_value(json.as_bytes());
         assert!(result.is_ok());
     }
 
     #[test]
     fn test_validate_base64_trace_id() {
         let json = r#"{"traceId": "CvdlGRbNQ92ESPshHIAxnA=="}"#;
-        let result = normalize_json_bytes(json.as_bytes());
+        let result = normalized_value(json.as_bytes());
         assert!(result.is_ok());
     }
 
     #[test]
     fn test_invalid_trace_id() {
         let json = r#"{"traceId": "not-valid-hex-or-base64!!!"}"#;
-        let result = normalize_json_bytes(json.as_bytes());
+        let result = normalized_value(json.as_bytes());
         assert!(result.is_err());
     }
 
@@ -332,8 +255,7 @@ mod tests {
                 }]
             }]
         }"#;
-        let result = normalize_json_bytes(json.as_bytes()).unwrap();
-        let parsed: JsonValue = serde_json::from_slice(&result).unwrap();
+        let parsed = normalized_value(json.as_bytes()).unwrap();
         assert_eq!(
             parsed["resourceLogs"][0]["scopeLogs"][0]["logRecords"][0]["severityNumber"],
             13
